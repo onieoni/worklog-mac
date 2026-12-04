@@ -1,5 +1,6 @@
 import SwiftUI
 import AppKit
+import WidgetKit
 
 @MainActor final class Ledger: ObservableObject {
     @Published var notes:[WorkItem]=[]
@@ -20,10 +21,23 @@ import AppKit
         reviewFile=home.appendingPathComponent("Library/Application Support/LocalWorkLog/review.json")
         if let bytes=try? Data(contentsOf:reviewFile) {
             do {reviewed=try JSONDecoder().decode([String:Review].self,from:bytes)}
-            catch {notice="이전 검토 파일을 읽지 못했어. 새 검토 저장을 잠시 막았어."; readFailed=true}
+            catch {notice="Could not read previous reviews. Saving new reviews is disabled."; readFailed=true}
         }
     }
     private var readFailed=false
+    private var notesLoaded = false
+    private func updateWidget() {
+        guard notesLoaded, !demo, let url = WidgetSnapshot.fileURL(),
+              let data = try? JSONEncoder().encode(WidgetSnapshot.make(from: history, for: Date())),
+              (try? Data(contentsOf: url)) != data else { return }
+        do {
+            try data.write(to: url, options: .atomic)
+            WidgetCenter.shared.reloadTimelines(ofKind: WidgetSnapshot.kind)
+            WidgetCenter.shared.reloadTimelines(ofKind: WidgetSnapshot.calendarKind)
+        } catch {
+            NSLog("WorkLog: daily widget summary could not be saved.")
+        }
+    }
     @Published private(set) var suggested:[WorkItem]=[]
     private func refreshSuggestions() { suggested=WorkLog.pending(proposals,notes:notes,reviews:reviewed) }
     var history:[WorkItem] {
@@ -33,9 +47,9 @@ import AppKit
         let panel=NSOpenPanel()
         panel.canChooseFiles=false; panel.canChooseDirectories=true; panel.allowsMultipleSelection=false
         panel.directoryURL=folder
-        panel.message="읽기 전용으로 가져올 Work Logs 폴더를 골라줘."
+        panel.message="Choose the Work Logs folder to read from."
         if panel.runModal() == .OK, let url=panel.url {
-            folder=url; configured=true; demo=false; notes=[]; proposals=[]; refreshSuggestions(); UserDefaults.standard.set(url.path,forKey:"WorkLogFolder")
+            folder=url; configured=true; demo=false; notesLoaded=false; notes=[]; proposals=[]; refreshSuggestions(); UserDefaults.standard.set(url.path,forKey:"WorkLogFolder")
             Task {await reload()}
         }
     }
@@ -47,26 +61,26 @@ import AppKit
             (Result{try WorkLog.notes(n)},Result{try WorkLog.recent(c)})
         }.value
         var errors:[String]=[]
-        if readFailed {errors.append("검토 기록 파일을 읽지 못해 새 검토 저장은 잠겨 있어.")}
+        if readFailed {errors.append("Could not read saved reviews. Saving new reviews is disabled.")}
         switch data.0 {
-        case .success(let x): notes=x
-        case .failure: errors.append("Work Logs 폴더를 읽지 못했어. 상단 폴더 버튼으로 다시 선택해줘.")
+        case .success(let x): notes=x; notesLoaded=true
+        case .failure: errors.append("Could not read Work Logs. Choose the folder again using the toolbar.")
         }
         switch data.1 {
         case .success(let x): proposals=x
-        case .failure: errors.append("Codex 세션을 읽지 못했어. 기존 후보는 유지했어.")
+        case .failure: errors.append("Could not read Codex sessions. Existing suggestions were kept.")
         }
-        notice=errors.joined(separator:"\n"); refreshSuggestions(); loading=false
+        notice=errors.joined(separator:"\n"); refreshSuggestions(); loading=false; updateWidget()
     }
     func showDemo() {
         guard !loading else { return }
         demo=true
         let day=WorkLog.day(Date())
         notes=[
-            WorkItem(id:"demo-1",day:day,title:"샘플 · API 응답 오류 확인",project:"샘플 프로젝트",body:"증상\n일부 목록 요청이 DEMO-42 오류로 실패.\n\n해결\n조회 범위를 나눠 같은 조건으로 다시 요청.\n\n검증\n샘플 데이터에서 두 경계값 통과.",source:nil)
+            WorkItem(id:"demo-1",day:day,title:"Sample · Investigate an API response error",project:"Sample Project",body:"Symptom\nSome list requests failed with DEMO-42.\n\nFix\nSplit the range and retried with the same filters.\n\nVerification\nBoth boundary cases passed with sample data.",source:nil)
         ]
-        proposals=[WorkItem(id:"demo-2",day:day,title:"샘플 · 설정 변경 검토",project:"샘플 프로젝트",body:"개발계 확인 결과만 기록됨. 운영 반영 미확인.",source:nil,stage:.checked)]
-        notice="샘플 모드. 이 데이터는 가짜이며 저장하지 않아."
+        proposals=[WorkItem(id:"demo-2",day:day,title:"Sample · Review a configuration change",project:"Sample Project",body:"Verified in development. Production deployment is unconfirmed.",source:nil,stage:.checked)]
+        notice="Sample mode. This data is fictional and is not saved."
         refreshSuggestions()
     }
     func review(_ original:WorkItem, edited:WorkItem, skipped:Bool) -> Bool {
@@ -84,18 +98,18 @@ import AppKit
         do {
             try FileManager.default.createDirectory(at:reviewFile.deletingLastPathComponent(),withIntermediateDirectories:true,attributes:[.posixPermissions:0o700])
             try JSONEncoder().encode(next).write(to:reviewFile,options:.atomic)
-            reviewed=next; refreshSuggestions()
+            reviewed=next; refreshSuggestions(); updateWidget()
             return true
-        } catch { notice="검토 상태를 저장하지 못했어. 기존 상태는 유지했어."; return false }
+        } catch { notice="Could not save the review. The previous state was kept."; return false }
     }
 }
 
-enum SceneTab:String, CaseIterable { case search="검색", calendar="달력", review="검토 대기" }
+enum SceneTab:String, CaseIterable { case search="Search", calendar="Calendar", review="To Review" }
 
 @main struct LocalWorkLogApp: App {
     @StateObject var ledger=Ledger()
     var body:some Scene {
-        WindowGroup("작업일지",id:"main") {
+        WindowGroup("WorkLog",id:"main") {
             RootView().environmentObject(ledger)
                 .frame(minWidth:900,minHeight:560)
                 .task { await ledger.reload() }
@@ -104,6 +118,7 @@ enum SceneTab:String, CaseIterable { case search="검색", calendar="달력", re
 }
 
 struct RootView: View {
+    @Environment(\.scenePhase) private var scenePhase
     @EnvironmentObject var ledger:Ledger
     @State var tab:SceneTab = .search
     @State var query=""
@@ -129,20 +144,20 @@ struct RootView: View {
     var body:some View {
         VStack(spacing:0) {
             HStack(spacing:14) {
-                Label("작업일지",systemImage:"book.closed").font(.headline)
+                Label("WorkLog",systemImage:"book.closed").font(.headline)
                 Spacer()
-                Picker("보기",selection:$tab) { ForEach(SceneTab.allCases,id:\.self){Text($0 == .review ? "검토 대기 \(ledger.suggested.count)" : $0.rawValue).tag($0)} }
+                Picker("View",selection:$tab) { ForEach(SceneTab.allCases,id:\.self){Text($0 == .review ? "To Review \(ledger.suggested.count)" : $0.rawValue).tag($0)} }
                     .pickerStyle(.segmented).labelsHidden().frame(width:330)
                 Spacer()
                 if ledger.loading { ProgressView().controlSize(.small) }
-                Button { ledger.selectFolder() } label:{ Image(systemName:"folder") }.help("Work Logs 폴더 선택").accessibilityLabel("Work Logs 폴더 선택")
-                Button { Task {await ledger.reload()} } label:{ Image(systemName:"arrow.clockwise") }.help("로컬 기록 다시 읽기").accessibilityLabel("로컬 기록 다시 읽기").keyboardShortcut("r",modifiers:.command)
+                Button { ledger.selectFolder() } label:{ Image(systemName:"folder") }.help("Choose Work Logs folder").accessibilityLabel("Choose Work Logs folder")
+                Button { Task {await ledger.reload()} } label:{ Image(systemName:"arrow.clockwise") }.help("Reload local records").accessibilityLabel("Reload local records").keyboardShortcut("r",modifiers:.command)
             }.padding(.horizontal,17).padding(.vertical,11)
             if !ledger.configured && !ledger.demo {
                 HStack {
-                    Text("기존 기록을 보려면 옵시디언 Work Logs 폴더를 선택해줘.").frame(maxWidth:.infinity,alignment:.leading)
-                    Button("샘플 보기"){ ledger.showDemo() }
-                    Button("폴더 선택"){ ledger.selectFolder() }.buttonStyle(.borderedProminent)
+                    Text("Choose the Obsidian Work Logs folder to see your records.").frame(maxWidth:.infinity,alignment:.leading)
+                    Button("Show Sample"){ ledger.showDemo() }
+                    Button("Choose Folder"){ ledger.selectFolder() }.buttonStyle(.borderedProminent)
                 }.padding(10)
             }
             if !ledger.notice.isEmpty {
@@ -160,30 +175,41 @@ struct RootView: View {
                     } else {
                         VStack(spacing:8) {
                             Image(systemName:"doc.text.magnifyingglass").font(.system(size:28))
-                            Text("표시할 기록이 없어").font(.headline)
+                            Text("No records to show").font(.headline)
                         }.foregroundStyle(.secondary).frame(maxWidth:.infinity,maxHeight:.infinity)
                     }
                 }.frame(minWidth:310,idealWidth:520,maxWidth:.infinity,maxHeight:.infinity)
             }
             Divider()
             HStack {
-                Label(tab == .review ? "최근 7일 · 최근 변경 세션 최대 40개" : "로컬 작업일지 \(ledger.history.count)건",systemImage:"internaldrive")
+                Label(tab == .review ? "Last 7 days · Up to 40 recently changed sessions" : "Local records: \(ledger.history.count)",systemImage:"internaldrive")
                 Spacer()
-                Text("원본 훅·옵시디언 읽기 전용")
+                Text("Hook and Obsidian files are read-only")
             }.font(.caption).foregroundStyle(.secondary).padding(.horizontal,15).padding(.vertical,7)
         }
         .onChange(of:tab) { _,_ in selectedID=nil }
+        .onOpenURL { url in
+            guard let day = WidgetSnapshot.linkedDay(url), let date = WorkLog.date(day) else { return }
+            project = ""; selectedID = nil
+            month = date; selectedDay = day; tab = .calendar
+        }
+        .onChange(of: scenePhase) { _, phase in
+            if phase == .active { Task { await ledger.reload() } }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .NSCalendarDayChanged)) { _ in
+            Task { await ledger.reload() }
+        }
     }
     var sidebar:some View {
         ScrollView {
             VStack(alignment:.leading,spacing:6) {
-                Text("프로젝트").font(.caption.bold()).foregroundStyle(.secondary).padding(.leading,9).padding(.bottom,3)
-                filterRow("전체 프로젝트",value:"",icon:"tray")
+                Text("Projects").font(.caption.bold()).foregroundStyle(.secondary).padding(.leading,9).padding(.bottom,3)
+                filterRow("All Projects",value:"",icon:"tray")
                 ForEach(projects,id:\.self){filterRow($0,value:$0,icon:"folder")}
                 if tab == .search {
                     Divider().padding(.vertical,8)
-                    Text("기간").font(.caption.bold()).foregroundStyle(.secondary).padding(.leading,9)
-                    Picker("기간",selection:$period) { Text("전체").tag(0); Text("최근 7일").tag(7); Text("최근 30일").tag(30); Text("최근 90일").tag(90) }
+                    Text("Date Range").font(.caption.bold()).foregroundStyle(.secondary).padding(.leading,9)
+                    Picker("Date Range",selection:$period) { Text("All Time").tag(0); Text("Last 7 Days").tag(7); Text("Last 30 Days").tag(30); Text("Last 90 Days").tag(90) }
                         .labelsHidden().padding(.horizontal,8)
                 }
             }.padding(12)
@@ -200,20 +226,20 @@ struct RootView: View {
             if tab == .search {
                 HStack(spacing:8){
                     Image(systemName:"magnifyingglass").foregroundStyle(.secondary)
-                    TextField("이슈 번호, 에러 문구, 작업 키워드",text:$query).textFieldStyle(.plain)
-                    if !query.isEmpty {Button {query=""} label:{Image(systemName:"xmark.circle.fill")}.buttonStyle(.plain).accessibilityLabel("검색어 지우기")}
+                    TextField("Issue ID, error text, or keyword",text:$query).textFieldStyle(.plain)
+                    if !query.isEmpty {Button {query=""} label:{Image(systemName:"xmark.circle.fill")}.buttonStyle(.plain).accessibilityLabel("Clear Search")}
                 }.padding(10).background(.quaternary.opacity(0.45),in:RoundedRectangle(cornerRadius:8)).padding(12)
             } else if tab == .calendar {
                 MonthView(month:$month,selectedDay:$selectedDay,items:byProject).padding(12)
             } else {
                 VStack(alignment:.leading,spacing:4) {
-                    Text("완료·검증 후보").font(.headline)
-                    Text("결과가 명시된 Codex 답변만 후보로 보여줘. 확정하기 전 원본을 확인할 수 있어.").font(.caption).foregroundStyle(.secondary)
+                    Text("Suggested Work Records").font(.headline)
+                    Text("Only Codex replies with a stated result are suggested. Check the source before saving.").font(.caption).foregroundStyle(.secondary)
                 }.frame(maxWidth:.infinity,alignment:.leading).padding(12)
             }
             Divider()
             if rows.isEmpty {
-                Text(ledger.loading ? "읽는 중…" : (tab == .review ? "지금 표시할 검토 후보가 없어." : "조건에 맞는 기록이 없어."))
+                Text(ledger.loading ? "Loading…" : (tab == .review ? "No suggestions to review." : "No matching records."))
                     .foregroundStyle(.secondary).frame(maxWidth:.infinity,maxHeight:.infinity)
             } else {
                 ScrollView {
@@ -240,7 +266,14 @@ struct MonthView:View {
     @Binding var selectedDay:String
     var items:[WorkItem]
     var monthStart:Date { WorkLog.calendar.dateInterval(of:.month,for:month)?.start ?? month }
-    var yearMonth:String { String(WorkLog.day(monthStart).prefix(7)).replacingOccurrences(of:"-",with:"년 ")+"월" }
+    var yearMonth:String {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US")
+        formatter.calendar = WorkLog.calendar
+        formatter.timeZone = WorkLog.seoul
+        formatter.dateFormat = "MMMM yyyy"
+        return formatter.string(from: monthStart)
+    }
     var cells:[Date?] {
         let c=WorkLog.calendar
         let blank=c.component(.weekday,from:monthStart)-1
@@ -260,12 +293,12 @@ struct MonthView:View {
             HStack {
                 Text(yearMonth).font(.title3.bold())
                 Spacer()
-                Button("오늘"){month=Date();selectedDay=WorkLog.day(month)}
-                Button {move(-1)} label:{Image(systemName:"chevron.left")}.accessibilityLabel("이전 달")
-                Button {move(1)} label:{Image(systemName:"chevron.right")}.accessibilityLabel("다음 달")
+                Button("Today"){month=Date();selectedDay=WorkLog.day(month)}
+                Button {move(-1)} label:{Image(systemName:"chevron.left")}.accessibilityLabel("Previous Month")
+                Button {move(1)} label:{Image(systemName:"chevron.right")}.accessibilityLabel("Next Month")
             }
             LazyVGrid(columns:Array(repeating:GridItem(.flexible(),spacing:3),count:7),spacing:3) {
-                ForEach(Array(["일","월","화","수","목","금","토"].enumerated()),id:\.offset){_,s in Text(s).font(.caption).foregroundStyle(.secondary)}
+                ForEach(Array(["Sun","Mon","Tue","Wed","Thu","Fri","Sat"].enumerated()),id:\.offset){_,s in Text(s).font(.caption).foregroundStyle(.secondary)}
                 ForEach(Array(cells.enumerated()),id:\.offset){_,d in
                     if let d {
                         let key=WorkLog.day(d)
@@ -273,14 +306,14 @@ struct MonthView:View {
                         Button {selectedDay=key} label:{
                             VStack(spacing:2) {
                                 Text(String(WorkLog.calendar.component(.day,from:d))).font(.callout)
-                                Text(count == 0 ? " " : "\(count)건").font(.system(size:9)).foregroundStyle(.secondary)
+                                Text(count == 0 ? " " : "\(count)").font(.system(size:9)).foregroundStyle(.secondary)
                             }.frame(maxWidth:.infinity,minHeight:34)
                              .background(selectedDay==key ? Color.accentColor.opacity(0.2) : Color.primary.opacity(0.035),in:RoundedRectangle(cornerRadius:5))
-                        }.buttonStyle(.plain).accessibilityLabel("\(key), 작업 \(count)건")
+                        }.buttonStyle(.plain).accessibilityLabel("\(key), \(count) records")
                     } else { Color.clear.frame(height:34) }
                 }
             }
-            Text(selectedDay + " 기록").font(.caption.bold()).frame(maxWidth:.infinity,alignment:.leading)
+            Text("Records for " + selectedDay).font(.caption.bold()).frame(maxWidth:.infinity,alignment:.leading)
         }
     }
 }
@@ -294,10 +327,10 @@ struct Detail: View {
                 Text(item.title).font(.title2.bold()).textSelection(.enabled)
                 HStack {
                     if let source=item.source,let url=URL(string:source) {
-                        Link(source.hasPrefix("codex:") ? "Codex 세션 열기" : "원본 Markdown 열기",destination:url)
+                        Link(source.hasPrefix("codex:") ? "Open Codex Session" : "Open Original Markdown",destination:url)
                     }
                     Spacer()
-                    Button("복사",systemImage:"doc.on.doc"){NSPasteboard.general.clearContents(); NSPasteboard.general.setString(item.body,forType:.string)}
+                    Button("Copy",systemImage:"doc.on.doc"){NSPasteboard.general.clearContents(); NSPasteboard.general.setString(item.body,forType:.string)}
                 }.font(.callout)
                 Divider()
                 Text(item.body).textSelection(.enabled).frame(maxWidth:.infinity,alignment:.leading)
@@ -315,19 +348,19 @@ struct ReviewDetail:View {
     var body:some View {
         VStack(alignment:.leading,spacing:12) {
             Text(item.project+"  ·  "+item.day).font(.caption).foregroundStyle(.secondary)
-            Text(item.stage?.title ?? "검토 대기").font(.headline)
-            TextField("작업 제목",text:$title).font(.title3)
+            Text(item.stage?.title ?? "To Review").font(.headline)
+            TextField("Work Title",text:$title).font(.title3)
             TextEditor(text:$bodyText).font(.body).border(.quaternary)
             HStack {
-                if let link=item.source,let url=URL(string:link){ Link("Codex 세션 열기",destination:url) }
+                if let link=item.source,let url=URL(string:link){ Link("Open Codex Session",destination:url) }
                 Spacer()
-                Button("건너뛰기"){ _=ledger.review(item,edited:item,skipped:true) }.disabled(ledger.demo)
-                Button("앱에 확정") {
+                Button("Skip"){ _=ledger.review(item,edited:item,skipped:true) }.disabled(ledger.demo)
+                Button("Save to WorkLog") {
                     var e=item;e.title=title.trimmingCharacters(in:.whitespacesAndNewlines);e.body=bodyText
                     _=ledger.review(item,edited:e,skipped:false)
                 }.buttonStyle(.borderedProminent).disabled(ledger.demo || title.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty)
             }
-            Text("확정과 건너뛰기는 이 앱에만 저장돼. 옵시디언은 변경하지 않아.").font(.caption).foregroundStyle(.secondary)
+            Text("Saved and skipped reviews stay in this app. Obsidian is not changed.").font(.caption).foregroundStyle(.secondary)
         }.padding(20).frame(maxWidth:.infinity,maxHeight:.infinity,alignment:.topLeading)
     }
 }

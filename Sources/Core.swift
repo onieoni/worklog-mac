@@ -13,7 +13,7 @@ struct WorkItem: Codable, Identifiable, Hashable {
         case prepared = 1, checked, pushed, deployed
         static func <(l: Self, r: Self) -> Bool { l.rawValue < r.rawValue }
         var title: String { switch self {
-        case .prepared: "작성·준비"; case .checked: "확인·검증"; case .pushed: "반영·푸시"; case .deployed: "배포 기록"
+        case .prepared: "Prepared"; case .checked: "Verified"; case .pushed: "Pushed"; case .deployed: "Deployed"
         } }
     }
     var days: [String] { affectedDays ?? [day] }

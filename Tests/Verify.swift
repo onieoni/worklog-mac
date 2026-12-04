@@ -15,6 +15,54 @@ import Foundation
         precondition(WorkLog.proposalStage("운영 반영 완료를 확인했습니다.") == .deployed)
         precondition(WorkLog.proposalStage("이미지 빌드가 실패했습니다. 다음 승인 대기.") == nil)
         precondition(WorkLog.proposalStage("쿼리 작성했습니다. 실행하지 않았습니다.") == nil)
+        let today = WorkLog.iso("2026-11-30T14:59:59Z")!
+        let midnight = WorkLog.iso("2026-11-30T15:00:00Z")!
+        let snapshot = WidgetSnapshot.make(from: note, for: today)
+        precondition(snapshot.day == "2026-11-30" && snapshot.count(for: today) == 2)
+        precondition(snapshot.count(for: midnight) == nil)
+        precondition(WidgetSnapshot.linkedDay(WidgetSnapshot.link(for: snapshot.day)) == snapshot.day)
+        precondition(WidgetSnapshot.linkedDay(URL(string: "worklog://calendar/2026-02-30")!) == nil)
+        precondition(WidgetSnapshot.linkedDay(URL(string: "https://calendar/2026-11-30")!) == nil)
+        precondition(WidgetSnapshot.linkedDay(URL(string: "worklog://calendar/2026-11-30?unexpected=1")!) == nil)
+
+        let legacyJSON = Data(#"{"day":"2026-11-30","count":2}"#.utf8)
+        let legacySnapshot = try JSONDecoder().decode(WidgetSnapshot.self, from: legacyJSON)
+        precondition(legacySnapshot.count(for: today) == 2 && legacySnapshot.monthCounts == nil)
+        precondition(legacySnapshot.monthlyCount(for: "2026-11-30") == 2)
+        precondition(legacySnapshot.monthlyCount(for: "2026-11-29") == nil)
+        var repeated = note[0]
+        repeated.affectedDays = ["2026-11-30", "2026-11-30", "2026-12-01", "2027-01-01"]
+        let months = WidgetSnapshot.make(from: [repeated, note[1]], for: today)
+        precondition(months.monthlyCount(for: "2026-11-30") == 2)
+        precondition(months.monthlyCount(for: "2026-12-01") == 1)
+        precondition(months.monthlyCount(for: "2026-12-02") == 0)
+        precondition(months.monthlyCount(for: "2027-01-01") == nil)
+        precondition(months.monthlyCount(for: "2026-11-31") == nil)
+        let december = WidgetSnapshot.make(from: [repeated], for: midnight)
+        precondition(december.monthlyCount(for: "2027-01-01") == 1)
+        let sixWeeks = WidgetSnapshot.monthCells(for: WorkLog.date("2026-08-15")!)
+        precondition(sixWeeks.count == 42 && sixWeeks[6] == "2026-08-01" && sixWeeks[36] == "2026-08-31")
+        let leap = WidgetSnapshot.monthCells(for: WorkLog.date("2028-02-01")!)
+        precondition(leap.compactMap { $0 }.count == 29 && leap.contains("2028-02-29"))
+        precondition(leap.compactMap { $0 }.allSatisfy { WidgetSnapshot.linkedDay(WidgetSnapshot.link(for: $0)) == $0 })
+
+        var long = note[0]
+        long.title = "  private   title \n " + String(repeating: "x", count: 90)
+        long.body = "BODY MUST NOT REACH WIDGET"
+        let summary = WidgetSnapshot.make(from: [long, note[1], repeated], for: today)
+        let encodedSummary = try JSONEncoder().encode(summary)
+        precondition(!String(decoding: encodedSummary, as: UTF8.self).contains(long.body))
+        precondition(!String(decoding: encodedSummary, as: UTF8.self).contains("file:///test"))
+        precondition(summary.titles(for: "2026-11-30").count == 2)
+        precondition(summary.titles(for: "2026-11-30")[0].hasPrefix("private title "))
+        precondition(summary.titles(for: "2026-11-30")[0].count == 64)
+        precondition(summary.monthlyCount(for: "2025-11-01") == 0)
+        precondition(summary.monthlyCount(for: "2025-10-31") == nil)
+        precondition(WidgetSnapshot.selectable("2025-11-01", relativeTo: today))
+        precondition(!WidgetSnapshot.selectable("2026-12-01", relativeTo: today))
+        precondition(WidgetCalendarSelection.resolve(.init(day: "2025-10-31"), relativeTo: today) == "2026-11-30")
+        precondition(WidgetCalendarSelection.resolve(.init(day: "2026-10-09"), relativeTo: today) == "2026-10-09")
+
         let session="deadbeef-1234-1234-1234-0123456789ab"
         let start=json(["type":"session_meta","payload":["id":session,"cwd":"/Users/test/project"]])
         let time="2026-11-30T07:40:00Z"
@@ -42,7 +90,7 @@ import Foundation
         precondition(WorkLog.pending(base,notes:known,reviews:[:]).count==2)
         let unrelated=WorkLog.transcript([json(["type":"session_meta","payload":["id":session,"cwd":"/Users/test/.orca/bot"]]),u1,check].joined(separator:"\n"),fallbackID:"",since:"2026-11-30")
         precondition(unrelated.isEmpty)
-        print("PASS: note parsing, KST, failure and commentary exclusion, work identity, skip/confirm dedup, stage update, source coverage")
+        print("PASS: widget month grid, snapshot compatibility, date links, note parsing, KST, failure and commentary exclusion, work identity, skip/confirm dedup, stage update, source coverage")
         if CommandLine.arguments.contains("--probe-local") {
             let home=FileManager.default.homeDirectoryForCurrentUser
             let notes=try WorkLog.notes(home.appendingPathComponent("Documents/Obsidian Vault/Work Logs"))
